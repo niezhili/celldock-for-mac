@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Network
 import OSLog
@@ -26,6 +27,8 @@ final class SOCKSProxyServer {
     private var listener: NWListener?
     private var sessions: [UUID: SOCKSProxySession] = [:]
     private var binding: SOCKSModuleNetworkBindingSnapshot?
+    private var activeBinding: SOCKSModuleNetworkBindingSnapshot?
+    private var activeInterfaceIndex: UInt32 = 0
 
     init(
         configuration: SOCKSProxyConfiguration,
@@ -41,12 +44,30 @@ final class SOCKSProxyServer {
     }
 
     /// Pushed from the controller whenever the module's live network identity
-    /// changes. Sessions read it without hopping to the main thread, which keeps
-    /// the main actor off the connection path.
+    /// changes. New sessions read `binding` without hopping to the main thread,
+    /// which keeps the main actor off the connection path. The applied snapshot
+    /// is remembered separately so a wake can detect that existing sessions
+    /// are pinned to an interface that no longer exists.
     func updateBinding(_ snapshot: SOCKSModuleNetworkBindingSnapshot?) {
         lock.lock()
         binding = snapshot
+        activeBinding = snapshot
+        activeInterfaceIndex = snapshot.flatMap { if_nametoindex($0.bsdName) } ?? 0
         lock.unlock()
+    }
+
+    /// IP_BOUND_IF pins a socket to the interface *index*, not its BSD name.
+    /// Sleep / USB re-enumeration can preserve the name while replacing the
+    /// index, so the index must be compared as part of the live identity.
+    func isBindingCurrent(_ snapshot: SOCKSModuleNetworkBindingSnapshot?) -> Bool {
+        lock.lock()
+        let applied = activeBinding
+        let appliedIndex = activeInterfaceIndex
+        lock.unlock()
+        guard let applied, let snapshot else { return applied == nil && snapshot == nil }
+        guard applied == snapshot else { return false }
+        let currentIndex = if_nametoindex(snapshot.bsdName)
+        return currentIndex != 0 && currentIndex == appliedIndex
     }
 
     private func currentBinding() -> SOCKSModuleNetworkBindingSnapshot? {

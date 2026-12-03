@@ -47,6 +47,18 @@ final class NetworkServiceController {
         queue.async { [weak self] in self?.refreshNow() }
     }
 
+    /// Wake and USB re-enumeration must publish even when every status field is
+    /// byte-for-byte identical to the pre-sleep snapshot. Clearing the cache
+    /// forces the next refreshNow() down its publish path.
+    func invalidatePublishedState() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.lastPublishedStatus = nil
+            self.lastPublishedStatuses = [:]
+            self.reportedAddressOverlapLocationIDs = []
+        }
+    }
+
     func setPreferredLocationID(_ locationID: UInt32?) {
         queue.async { [weak self] in
             guard let self, self.preferredLocationID != locationID else { return }

@@ -9,6 +9,11 @@ private let cellularNetworkLogger = Logger(
     category: "CellularNetwork"
 )
 
+private let wakeRecoveryLogger = Logger(
+    subsystem: "app.celldock.mac",
+    category: "WakeRecovery"
+)
+
 private struct NetworkModuleRestartContext {
     let moduleID: CellularModuleID
     let locationID: UInt32
@@ -19,6 +24,7 @@ private struct NetworkModuleRestartContext {
 final class AppState: ObservableObject {
     lazy var socksProxyController = SOCKSProxyController(appState: self)
     lazy var voWiFiController = VoWiFiController(appState: self)
+    private lazy var wakeRecoveryCoordinator = SystemWakeRecoveryCoordinator(appState: self)
     @Published private(set) var modem = ModemSnapshot()
     @Published private(set) var euicc = EUICCSnapshot.empty
     @Published private(set) var network = CellularNetworkStatus()
@@ -499,6 +505,7 @@ final class AppState: ObservableObject {
                 self.networkModuleRestartTask = nil
                 self.pendingNetworkModuleRestart = nil
                 self.alertSounds.stopAll()
+                self.wakeRecoveryCoordinator.stop()
                 self.socksProxyController.stop()
                 self.voWiFiController.stop()
                 self.modemInventoryService.stop()
@@ -675,6 +682,7 @@ final class AppState: ObservableObject {
 
         networkController.startMonitoring()
         modemService.start()
+        wakeRecoveryCoordinator.start()
 
         scheduleInitialSetupPromptIfNeeded()
     }
@@ -1584,6 +1592,67 @@ final class AppState: ObservableObject {
                 )
             }
         }
+    }
+
+    // MARK: - Wake recovery
+
+    /// Wake starts a fresh failure domain: the pre-sleep attempt budget and
+    /// restart guard must not suppress the normal recovery ladder.
+    func beginWakeRecovery() {
+        cellularLinkRecoveryTask?.cancel()
+        cellularLinkRecoveryTask = nil
+        cellularLinkRecoveryGeneration &+= 1
+        completedCellularLinkRecoveryAttempts.removeAll()
+        didRestartModuleForCellularRecovery.removeAll()
+        lastCellularModuleRestartAt.removeAll()
+        recoveringNetworkLinkModuleID = nil
+        cellularLinkRecoveryInFlight = false
+        cellularRecoveryOwnsNetworkChange = false
+        if isChangingNetwork { isChangingNetwork = false }
+        wakeRecoveryLogger.notice(
+            "reset recovery budget generation=\(self.cellularLinkRecoveryGeneration)"
+        )
+    }
+
+    /// The first refresh wakes IOKit enumeration; the second runs after the
+    /// USB stack has settled. Both force publication even when no status field
+    /// changed from its pre-sleep value.
+    func wakeRefresh() {
+        modemInventoryService.refresh()
+        modemService.refresh()
+        for service in secondaryModemServices.values { service.refresh() }
+        networkController.invalidatePublishedState()
+        networkController.refresh()
+    }
+
+    func wakeRecoverIfNeeded() {
+        if cellularLinkRecoveryCandidate() != nil {
+            scheduleCellularLinkRecoveryIfNeeded()
+            return
+        }
+        // A stale snapshot can leave no candidate because the module still
+        // looks connected with usbNetMode == 1. Reconfigure once, then recheck.
+        guard let moduleID = primaryDataModuleID,
+              networkMode(for: moduleID).isEnabled else { return }
+        applyCurrentCellularNetworkConfiguration { [weak self] result in
+            guard let self else { return }
+            self.logNetworkActionResult(result.displayResult, action: "wake-reconfigure")
+            self.networkController.invalidatePublishedState()
+            self.networkController.refresh()
+            self.scheduleCellularLinkRecoveryIfNeeded()
+        }
+    }
+
+    var isCellularLinkActiveForWakeRecovery: Bool {
+        guard let moduleID = primaryDataModuleID else { return network.isActive }
+        return networkStatus(for: moduleID).isActive
+    }
+
+    /// Rebuilding before the link is active would pin sockets to an interface
+    /// that is not carrying traffic, so this is called only after verification.
+    func wakeRebuildProxies() {
+        socksProxyController.reconcile()
+        voWiFiController.rebuildRelaysForWake()
     }
 
     /// Picks the next module whose link needs repairing. The preferred module

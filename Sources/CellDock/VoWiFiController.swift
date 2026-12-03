@@ -69,6 +69,13 @@ final class VoWiFiController: ObservableObject {
         reconcileModules()
     }
 
+    /// Called by wake recovery once the cellular link is verified. Recomputes
+    /// the Mac-side host identity against the current Wi-Fi address/gateway and
+    /// restarts sessions whose upstream binding is now stale.
+    func rebuildRelaysForWake() {
+        reconcileRelayIdentities()
+    }
+
     func stop() {
         observations.removeAll()
         polls.values.forEach { $0.cancel() }

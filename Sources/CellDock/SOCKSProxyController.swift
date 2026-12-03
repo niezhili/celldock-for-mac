@@ -119,8 +119,18 @@ final class SOCKSProxyController: ObservableObject {
     private func ensureServer(_ config: SOCKSProxyConfiguration, password: String?) {
         // A fresh snapshot is pushed on every reconcile, which fires on network
         // status changes, so sessions never have to reach back to the main actor.
-        let binding = appState.socksProxyNetworkBinding(forModuleIMEI: config.moduleIMEI)
-        if let existing = servers[config.id], existing.configuration == config {
+        guard let binding = appState.socksProxyNetworkBinding(
+            forModuleIMEI: config.moduleIMEI
+        ) else {
+            // No live interface to pin to: drop the listener and every session
+            // instead of leaving stale sockets bound to a vanished interface.
+            stopServer(config.id)
+            apply(.stoppedModuleOffline, to: config.id, name: config.name)
+            return
+        }
+        if let existing = servers[config.id],
+           existing.configuration == config,
+           existing.isBindingCurrent(binding) {
             existing.updateBinding(binding)
             return
         }
